@@ -1,3 +1,21 @@
+# sing-box 定制版 CI：用官方源码 + -tags "with_v2ray_api with_utls" 编译，发布到本仓库自己的 Releases。
+# 不 fork sing-box：每次从上游 SagerNet/sing-box 拉指定版本的源码 tarball 编译。
+#
+# 为什么需要两个 tag：
+#   with_v2ray_api —— V2Ray API（面板按用户统计流量就靠它）。
+#   with_utls      —— Reality 必须的 uTLS。只加 with_v2ray_api 时 Reality 入站起不来
+#                     （sing-box check 报 "uTLS, which is required by reality is not included in this build"）。
+# 版本号用 ldflags 写进二进制（constant.Version），否则 sing-box version 报 unknown，
+# 面板 agent 的版本比对会失效。
+#
+# 触发方式：
+#   1) 手动：Actions → Build sing-box (with V2Ray API) → Run workflow，填 sing-box 版本号（如 1.14.7）。
+#   2) 定时：每周一检查上游最新版，有新版自动构建并发布（见 schedule；不需要可删掉）。
+# 发布产物（agent 升级时按这个名字下载，必须保持）：
+#   sing-box-<版本>-linux-amd64.tar.gz
+#   sing-box-<版本>-linux-arm64.tar.gz
+#   （包里只有一个文件：sing-box 可执行文件）
+# 发布 tag：v<版本>（如 v1.14.7），agent 用 GitHub API 读 latest release 的 tag_name。
 name: Build sing-box (with V2Ray API)
 
 on:
@@ -17,6 +35,11 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      # 必须先 checkout：gh release view / gh release create 未指定 --repo，靠 git 推断当前仓库；
+      # 没有 .git 时报 fatal: not a git repository，发布步骤失败（2026-12-04 首次构建即因此失败）。
+      - name: 检出本仓库
+        uses: actions/checkout@v4
+
       - name: 确定版本
         id: ver
         run: |
