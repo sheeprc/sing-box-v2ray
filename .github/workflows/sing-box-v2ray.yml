@@ -1,0 +1,97 @@
+name: Build sing-box (with V2Ray API)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "sing-box 版本号（不带 v，如 1.14.7；留空则用上游最新正式版）"
+        required: false
+        default: ""
+  schedule:
+    - cron: "0 2 * * 1"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 确定版本
+        id: ver
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+          else
+            VER=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'].lstrip('v'))")
+          fi
+          if ! printf '%s' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "版本号不合法: $VER" >&2; exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "sing-box 版本: $VER"
+
+      - name: 本仓库是否已有该版本
+        id: exists
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          if gh release view "v$VER" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "v$VER 已发布，跳过构建。"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: 下载 sing-box 源码
+        if: steps.exists.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          curl -fsSL "https://github.com/SagerNet/sing-box/archive/refs/tags/v$VER.tar.gz" -o sing-box-src.tar.gz
+          tar -xzf sing-box-src.tar.gz
+          mv "sing-box-$VER" sing-box-src
+          ls sing-box-src/cmd/sing-box
+
+      - name: 安装 Go（按 sing-box go.mod 要求的版本）
+        if: steps.exists.outputs.exists == 'false'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sing-box-src/go.mod
+          cache-dependency-path: sing-box-src/go.sum
+
+      - name: 编译（amd64 + arm64）
+        if: steps.exists.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          cd sing-box-src
+          for ARCH in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH \
+              go build -trimpath -ldflags "-s -w -X github.com/sagernet/sing-box/constant.Version=$VER" \
+              -tags "with_v2ray_api with_utls" \
+              -o "sing-box-$VER-linux-$ARCH/sing-box" ./cmd/sing-box
+            tar -czf "sing-box-$VER-linux-$ARCH.tar.gz" -C "sing-box-$VER-linux-$ARCH" sing-box
+          done
+          ls -la sing-box-*.tar.gz
+          ./sing-box-$VER-linux-amd64/sing-box version
+          cat > /tmp/probe.json <<'JSON'
+          {"log":{"level":"warn"},"experimental":{"v2ray_api":{"listen":"127.0.0.1:18080","stats":{"enabled":true}}},"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}
+          JSON
+          ./sing-box-$VER-linux-amd64/sing-box check -c /tmp/probe.json
+
+      - name: 发布到本仓库 Releases
+        if: steps.exists.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          gh release create "v$VER" \
+            --title "sing-box $VER (with V2Ray API + uTLS)" \
+            --notes "官方 sing-box $VER 源码编译，仅加两个构建 tag：with_v2ray_api（面板按用户统计流量）与 with_utls（Reality 必需）。不改任何源码。产物命名与官方一致，供 NetByRc 面板升级拉取。" \
+            "sing-box-src/sing-box-$VER-linux-amd64.tar.gz" \
+            "sing-box-src/sing-box-$VER-linux-arm64.tar.gz"
+        env:
+          GH_TOKEN: ${{ github.token }}
