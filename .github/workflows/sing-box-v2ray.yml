@@ -42,13 +42,18 @@ jobs:
 
       - name: 确定版本
         id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [ -n "${{ inputs.version }}" ]; then
             VER="${{ inputs.version }}"
           else
-            VER=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'].lstrip('v'))")
+            # 不带认证的 API 调用每小时每 IP 只有 60 次，Actions 构建机共用出口 IP 常被限流 403；
+            # 用内置 GITHUB_TOKEN 认证后额度大幅提升（2026-12-04 第二次构建即因此 403 失败）。
+            VER=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/SagerNet/sing-box/releases/latest | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'].lstrip('v'))")
           fi
+          # 只认 X.Y.Z，防注入。
           if ! printf '%s' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "版本号不合法: $VER" >&2; exit 1
           fi
