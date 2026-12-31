@@ -160,10 +160,10 @@ jobs:
         if: steps.check.outputs.need_build == 'true'
         run: |
           set -euo pipefail
-          # 用 apt 的 qemu-user-static 直接跑 arm64 二进制，不引入第三方 action（少一个供应链面）。
+          # 用 apt 的 qemu 直接跑 arm64 二进制，不引入第三方 action（少一个供应链面）。新版 Ubuntu 包名 qemu-user（二进制 qemu-aarch64），旧包名 qemu-user-static（二进制 qemu-aarch64-static），两者都兼容：安装与调用都优先用存在的那个。
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user-static
-          qemu-aarch64-static --version | head -1
+          sudo apt-get install -y -qq qemu-user-static || sudo apt-get install -y -qq qemu-user
+          "$(command -v qemu-aarch64-static || command -v qemu-aarch64)" --version | head -1
 
       - name: 编译（amd64 + arm64）并冒烟
         if: steps.check.outputs.need_build == 'true'
@@ -215,7 +215,7 @@ jobs:
             "$@" check -c /tmp/probe-quic.json
           }
           smoke amd64 "./sing-box-$VER-linux-amd64/sing-box"
-          smoke arm64 qemu-aarch64-static "./sing-box-$VER-linux-arm64/sing-box"
+          smoke arm64 "$(command -v qemu-aarch64-static || command -v qemu-aarch64)" "./sing-box-$VER-linux-arm64/sing-box"
 
       - name: 发布到本仓库 Releases
         if: steps.check.outputs.need_build == 'true'
