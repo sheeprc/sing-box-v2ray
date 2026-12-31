@@ -1,40 +1,60 @@
 # sing-box 定制版 CI：用官方源码 + 官方完整构建 tag 再加 with_v2ray_api 编译，发布到本仓库自己的 Releases。
-# 不 fork sing-box：每次从上游 SagerNet/sing-box 拉指定版本的源码 tarball 编译。
+# 不 fork sing-box：每次从上游 SagerNet/sing-box 拉指定版本的源码编译（git clone 指定 tag，见下方说明）。
 #
-# 构建 tag = 官方 1.14.7 默认清单（release/DEFAULT_BUILD_TAGS_OTHERS）+ with_v2ray_api。
-# 官方清单含 with_quic（HY2/TUIC 必需）、with_wireguard、with_acme、with_clash_api、
-# with_gvisor、with_dhcp、with_tailscale、with_ccm、with_ocm、with_cloudflared、with_usbip、
-# with_openvpn、with_openconnect、badlinkname、tfogo_checklinkname0 等。
+# 构建 tag = 上游源码自带的 release/DEFAULT_BUILD_TAGS_OTHERS + with_v2ray_api，构建时现读现拼，
+# 不再写死清单（写死的 1.14.7 清单已漂移：官方 1.14.10 起删 with_ccm/with_ocm、加 http2legacy，
+# 定制版因此缺 http2legacy 且一直没被发现）。官方清单含 with_quic（HY2/TUIC 必需）、with_wireguard、
+# with_acme、with_clash_api、with_gvisor、with_dhcp、with_tailscale、with_cloudflared、with_usbip、
+# with_openvpn、with_openconnect、badlinkname、tfogo_checklinkname0 等，以上游文件为准。
 # 只加 with_v2ray_api + with_utls 时是“缩水版”：HY2/TUIC 入站起不来
 # （sing-box check 报 "QUIC is not included in this build"，2026-12-04 RACKNERD/HLJOY 升级失败即因此）。
 # 用官方完整清单 = 定制版是官方版的超集（官方能跑的协议全能跑，再加 V2Ray API），以后加任何协议都不会再缺 tag。
 # badlinkname/tfogo_checklinkname0（kTLS 与底层 TLS 用）必须配 -checklinkname=0 链接参数，
-# 否则 Go 1.23+ 的链接器拒绝链接、编译失败；官方链接参数见 release/LDFLAGS。
+# 否则 Go 1.23+ 的链接器拒绝链接、编译失败；链接参数同样现读上游 release/LDFLAGS（读不到才用兜底值）。
 # 版本号用 ldflags 写进二进制（constant.Version），否则 sing-box version 报 unknown，
 # 面板 agent 的版本比对会失效。
 #
 # 触发方式：
-#   1) 手动：Actions → Build sing-box (with V2Ray API) → Run workflow，填 sing-box 版本号（如 1.14.7）。
-#   2) 定时：每周一检查上游最新版，有新版自动构建并发布（见 schedule；不需要可删掉）。
+#   1) 手动：Actions → Build sing-box (with V2Ray API) → Run workflow。
+#      version 留空 = 上游最新正式版；填版本号（如 1.14.13，不带 v）= 打指定版。
+#      force_rebuild 勾选 = 即使该版本已发布也强制重打并覆盖资产（坏包修复用）。
+#   2) 定时：每天检查上游最新正式版，有新版自动构建发布；无新版几秒空跑结束。
+#      注意 GitHub schedule 经常延迟数小时，实际出包时间以 Actions 记录为准。
+# 已发布版本的自愈：每次运行先校验该版本 release 的两个架构资产是否齐全、大小非零且带 sha256 digest；
+# 缺失/损坏则自动重打补齐（gh release upload --clobber 覆盖），完整才跳过。
+# 失败告警（可选）：仓库 Settings → Secrets and variables → Actions 配置
+#   TELEGRAM_BOT_TOKEN 与 TELEGRAM_CHAT_ID 后，构建失败会发 Telegram 通知；未配置自动跳过。
 # 发布产物（agent 升级时按这个名字下载，必须保持）：
 #   sing-box-<版本>-linux-amd64.tar.gz
 #   sing-box-<版本>-linux-arm64.tar.gz
 #   （包里只有一个文件：sing-box 可执行文件）
-# 发布 tag：v<版本>（如 v1.14.7），agent 用 GitHub API 读 latest release 的 tag_name。
+# 发布 tag：v<版本>（如 v1.14.13），agent 用 GitHub API 读 latest release 的 tag_name。
 name: Build sing-box (with V2Ray API)
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "sing-box 版本号（不带 v，如 1.14.7；留空则用上游最新正式版）"
+        description: "sing-box 版本号（不带 v，如 1.14.13；留空则用上游最新正式版）"
         required: false
         default: ""
+        type: string
+      force_rebuild:
+        description: "强制重打（该版本已发布也重新编译并覆盖资产，坏包修复用）"
+        required: false
+        default: false
+        type: boolean
   schedule:
-    - cron: "0 2 * * 1"
+    # 每天 UTC 02:00（北京时间 10:00）检查上游最新正式版。GitHub 定时常延迟数小时。
+    - cron: "0 2 * * *"
 
 permissions:
   contents: write
+
+# 定时与手动触发不要并发跑，避免两个构建同时建/覆盖同一个 release。
+concurrency:
+  group: sing-box-build
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -42,17 +62,20 @@ jobs:
     steps:
       # 必须先 checkout：gh release view / gh release create 未指定 --repo，靠 git 推断当前仓库；
       # 没有 .git 时报 fatal: not a git repository，发布步骤失败（2026-12-04 首次构建即因此失败）。
+      # action 全部 pin 到 commit SHA（注释标版本），防浮动 tag 被改指；升级时手动改 SHA+注释。
       - name: 检出本仓库
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: 确定版本
         id: ver
         env:
           GH_TOKEN: ${{ github.token }}
+          # 输入一律走 env 传参，不插值进 run 脚本，消除脚本注入面；下面仍做 X.Y.Z 校验。
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if [ -n "${{ inputs.version }}" ]; then
-            VER="${{ inputs.version }}"
+          if [ -n "$INPUT_VERSION" ]; then
+            VER="$INPUT_VERSION"
           else
             # 不带认证的 API 调用每小时每 IP 只有 60 次，Actions 构建机共用出口 IP 常被限流 403；
             # 用内置 GITHUB_TOKEN 认证后额度大幅提升（2026-12-04 第二次构建即因此 403 失败）。
@@ -65,75 +88,174 @@ jobs:
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "sing-box 版本: $VER"
 
-      - name: 本仓库是否已有该版本
-        id: exists
-        run: |
-          set -euo pipefail
-          VER="${{ steps.ver.outputs.version }}"
-          if gh release view "v$VER" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "v$VER 已发布，跳过构建。"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+      - name: 检查已有 release 完整性
+        id: check
         env:
           GH_TOKEN: ${{ github.token }}
-
-      - name: 下载 sing-box 源码
-        if: steps.exists.outputs.exists == 'false'
+          VER: ${{ steps.ver.outputs.version }}
+          FORCE_REBUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.force_rebuild }}
         run: |
           set -euo pipefail
-          VER="${{ steps.ver.outputs.version }}"
-          curl -fsSL "https://github.com/SagerNet/sing-box/archive/refs/tags/v$VER.tar.gz" -o sing-box-src.tar.gz
-          tar -xzf sing-box-src.tar.gz
-          mv "sing-box-$VER" sing-box-src
+          if ! gh release view "v$VER" >/dev/null 2>&1; then
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
+            echo "need_build=true" >> "$GITHUB_OUTPUT"
+            echo "v$VER 尚未发布，需要构建。"
+            exit 0
+          fi
+          echo "release_exists=true" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE_REBUILD" = "true" ]; then
+            echo "need_build=true" >> "$GITHUB_OUTPUT"
+            echo "v$VER 已发布，但 force_rebuild 已勾选，强制重打并覆盖资产。"
+            exit 0
+          fi
+          # 已有版本不直接跳过：校验两个架构资产齐全、大小非零且带 sha256 digest，
+          # 缺失/损坏（坏包）则重打补齐，完整才跳过。
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VER" | VER="$VER" python3 -c '
+          import json, os, sys
+          ver = os.environ["VER"]
+          assets = {a.get("name"): a for a in json.load(sys.stdin).get("assets", [])}
+          for arch in ("amd64", "arm64"):
+              name = f"sing-box-{ver}-linux-{arch}.tar.gz"
+              a = assets.get(name)
+              if not a:
+                  print(f"资产缺失: {name}"); sys.exit(1)
+              if a.get("state") != "uploaded" or not a.get("size"):
+                  state = a.get("state"); size = a.get("size")
+                  print(f"资产不完整: {name} state={state} size={size}"); sys.exit(1)
+              digest = a.get("digest") or ""
+              if not digest.startswith("sha256:"):
+                  print(f"资产缺 sha256 digest: {name}"); sys.exit(1)
+          print("资产完整性校验通过")
+          '; then
+            echo "need_build=false" >> "$GITHUB_OUTPUT"
+            echo "v$VER 已发布且资产完整，跳过构建。"
+          else
+            echo "need_build=true" >> "$GITHUB_OUTPUT"
+            echo "v$VER 已发布但资产不完整，重打补齐。"
+          fi
+
+      - name: 拉取 sing-box 源码
+        id: src
+        if: steps.check.outputs.need_build == 'true'
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          # 用 git clone 指定 tag 而非源码 tarball：git 传输按对象哈希校验完整性，
+          # tarball 无官方校验和只能靠 TLS；且能记录实际构建的 commit 写进 release notes 可追溯。
+          git clone --depth 1 --branch "v$VER" https://github.com/SagerNet/sing-box.git sing-box-src
+          SRC_COMMIT=$(git -C sing-box-src rev-parse HEAD)
+          echo "commit=$SRC_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "上游源码 commit: $SRC_COMMIT"
           ls sing-box-src/cmd/sing-box
 
       - name: 安装 Go（按 sing-box go.mod 要求的版本）
-        if: steps.exists.outputs.exists == 'false'
-        uses: actions/setup-go@v5
+        if: steps.check.outputs.need_build == 'true'
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: sing-box-src/go.mod
           cache-dependency-path: sing-box-src/go.sum
 
-      - name: 编译（amd64 + arm64）
-        if: steps.exists.outputs.exists == 'false'
+      - name: 安装 qemu（arm64 冒烟用）
+        if: steps.check.outputs.need_build == 'true'
         run: |
           set -euo pipefail
-          VER="${{ steps.ver.outputs.version }}"
+          # 用 apt 的 qemu-user-static 直接跑 arm64 二进制，不引入第三方 action（少一个供应链面）。
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static
+          qemu-aarch64-static --version | head -1
+
+      - name: 编译（amd64 + arm64）并冒烟
+        if: steps.check.outputs.need_build == 'true'
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
           cd sing-box-src
-          # 构建 tag：官方 1.14.7 默认清单 + with_v2ray_api（面板流量统计）。
-          # -checklinkname=0 是官方链接参数（release/LDFLAGS），badlinkname 必需，缺了编不过。
-          # -trimpath + -s -w：去掉本机路径、减小体积。
+          # 构建 tag 现读上游清单再拼 with_v2ray_api（面板流量统计），官方清单变了自动跟上，不再写死。
+          test -f release/DEFAULT_BUILD_TAGS_OTHERS
+          TAGS=$(tr ',\n' '  ' < release/DEFAULT_BUILD_TAGS_OTHERS | tr -s ' ' | sed 's/^ //; s/ $//')
+          case " $TAGS " in *" with_quic "*) ;; *) echo "上游 tag 清单缺 with_quic，拒绝构建: $TAGS" >&2; exit 1;; esac
+          TAGS="$TAGS with_v2ray_api"
+          echo "构建 tag: $TAGS"
+          # 链接参数现读上游 release/LDFLAGS（badlinkname 必需的 -checklinkname=0 在里面），读不到用兜底值。
+          if [ -f release/LDFLAGS ]; then
+            UP_LDFLAGS=$(tr '\n' ' ' < release/LDFLAGS | tr -s ' ' | sed 's/^ //; s/ $//')
+          else
+            UP_LDFLAGS=""
+          fi
+          if [ -z "$UP_LDFLAGS" ]; then
+            UP_LDFLAGS="-X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0"
+          fi
+          case "$UP_LDFLAGS" in *'"'*|*'`'*|*'$('*) echo "上游 LDFLAGS 含可疑字符，拒绝构建" >&2; exit 1;; esac
+          echo "上游链接参数: $UP_LDFLAGS"
           for ARCH in amd64 arm64; do
             CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH \
-              go build -trimpath -ldflags "-s -w -X github.com/sagernet/sing-box/constant.Version=$VER -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0" \
-              -tags "with_gvisor with_quic with_dhcp with_wireguard with_utls with_acme with_clash_api with_tailscale with_ccm with_ocm with_cloudflared with_usbip with_openvpn with_openconnect badlinkname tfogo_checklinkname0 with_v2ray_api" \
+              go build -trimpath -ldflags "-s -w -X github.com/sagernet/sing-box/constant.Version=$VER $UP_LDFLAGS" \
+              -tags "$TAGS" \
               -o "sing-box-$VER-linux-$ARCH/sing-box" ./cmd/sing-box
             tar -czf "sing-box-$VER-linux-$ARCH.tar.gz" -C "sing-box-$VER-linux-$ARCH" sing-box
           done
           ls -la sing-box-*.tar.gz
-          ./sing-box-$VER-linux-amd64/sing-box version
+          # 冒烟三关（amd64 直跑、arm64 经 qemu 跑，同一套探针）：
+          # 1) version 能跑；2) v2ray_api 配置 check 过；3) HY2 入站（QUIC）check 过，
+          #    缺 with_quic 时报 "QUIC is not included in this build"。
           cat > /tmp/probe.json <<'JSON'
           {"log":{"level":"warn"},"experimental":{"v2ray_api":{"listen":"127.0.0.1:18080","stats":{"enabled":true}}},"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}
           JSON
-          ./sing-box-$VER-linux-amd64/sing-box check -c /tmp/probe.json
-          # 冒烟 2：HY2 入站（QUIC）——缺 with_quic 时 sing-box check 报 "QUIC is not included in this build"。
           openssl req -x509 -newkey rsa:2048 -keyout /tmp/smoke-key.pem -out /tmp/smoke-cert.pem -days 1 -nodes -subj "/CN=example.com" >/dev/null 2>&1
           cat > /tmp/probe-quic.json <<'JSON'
           {"log":{"level":"warn"},"inbounds":[{"type":"hysteria2","tag":"in-hy2","listen":"127.0.0.1","listen_port":18081,"users":[{"name":"test","password":"testtesttest"}],"tls":{"enabled":true,"server_name":"example.com","certificate_path":"/tmp/smoke-cert.pem","key_path":"/tmp/smoke-key.pem"}}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}
           JSON
-          ./sing-box-$VER-linux-amd64/sing-box check -c /tmp/probe-quic.json
+          smoke() {
+            echo "== 冒烟: $1 =="
+            shift
+            "$@" version
+            "$@" check -c /tmp/probe.json
+            "$@" check -c /tmp/probe-quic.json
+          }
+          smoke amd64 "./sing-box-$VER-linux-amd64/sing-box"
+          smoke arm64 qemu-aarch64-static "./sing-box-$VER-linux-arm64/sing-box"
 
       - name: 发布到本仓库 Releases
-        if: steps.exists.outputs.exists == 'false'
-        run: |
-          set -euo pipefail
-          VER="${{ steps.ver.outputs.version }}"
-          gh release create "v$VER" \
-            --title "sing-box $VER (official build tags + V2Ray API)" \
-            --notes "官方 sing-box $VER 源码编译，构建 tag 为官方默认清单（release/DEFAULT_BUILD_TAGS_OTHERS）再加 with_v2ray_api（面板按用户统计流量）。不改任何源码。产物命名与官方一致，供 NetByRc 面板升级拉取。" \
-            "sing-box-src/sing-box-$VER-linux-amd64.tar.gz" \
-            "sing-box-src/sing-box-$VER-linux-arm64.tar.gz"
+        if: steps.check.outputs.need_build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.ver.outputs.version }}
+          RELEASE_EXISTS: ${{ steps.check.outputs.release_exists }}
+          SRC_COMMIT: ${{ steps.src.outputs.commit }}
+        run: |
+          set -euo pipefail
+          NOTES="官方 sing-box $VER 源码编译（上游 commit $SRC_COMMIT），构建 tag 为上游 release/DEFAULT_BUILD_TAGS_OTHERS 再加 with_v2ray_api（面板按用户统计流量）。不改任何源码。产物命名与官方一致，供 NetByRc 面板升级拉取。"
+          if [ "$RELEASE_EXISTS" = "true" ]; then
+            # 坏包修复/强制重打：覆盖同名资产并刷新说明，tag 与 release 本身保留。
+            gh release upload "v$VER" --clobber \
+              "sing-box-src/sing-box-$VER-linux-amd64.tar.gz" \
+              "sing-box-src/sing-box-$VER-linux-arm64.tar.gz"
+            gh release edit "v$VER" --notes "$NOTES"
+            echo "v$VER 资产已覆盖更新。"
+          else
+            gh release create "v$VER" \
+              --title "sing-box $VER (official build tags + V2Ray API)" \
+              --notes "$NOTES" \
+              "sing-box-src/sing-box-$VER-linux-amd64.tar.gz" \
+              "sing-box-src/sing-box-$VER-linux-arm64.tar.gz"
+          fi
+
+      - name: 失败告警（Telegram，可选）
+        if: failure() || cancelled()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          set -uo pipefail
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+            echo "未配置 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID secrets，跳过告警。"
+            exit 0
+          fi
+          TEXT="sing-box 定制版构建失败：仓库 $GITHUB_REPOSITORY，版本 ${VER:-未知}，事件 $GITHUB_EVENT_NAME。查看：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${TEXT}" >/dev/null
+          echo "Telegram 告警已发送。"
